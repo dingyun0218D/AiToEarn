@@ -1,9 +1,12 @@
 import type { ArgumentsHost } from '@nestjs/common'
+import type { AssetsConfig, StorageProvider } from '@yikart/assets'
 import type { Request, Response } from 'express'
 import type { Observable } from 'rxjs'
+import type { RelayClientService } from './relay-client.service'
 import { firstValueFrom } from 'rxjs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
+import { RelayAccountException } from './relay-account.exception'
 import { RelayAuthException } from './relay-auth.exception'
 import { RelayExceptionFilter } from './relay-exception.filter'
 
@@ -118,6 +121,113 @@ describe('relay exception filter', () => {
     })
     expect(proxyRequest.data).not.toHaveProperty('groupId')
     expect(redisService.saveRelayCallbackTicket).toHaveBeenCalledWith(ticket, { userId: 'user-1', groupId: 'group-1' })
+  })
+
+  it('reads R2 cdnEndpoint objects through StorageProvider instead of unauthenticated endpoint GET', async () => {
+    const response = createResponse()
+    const request = {
+      method: 'POST',
+      originalUrl: '/v2/channels/publish/flows',
+      headers: {},
+      body: {
+        accountId: 'local-account-1',
+        imgUrlList: [
+          'https://pub-r2.example.dev/user/media/202612/photo.jpg',
+        ],
+      },
+      user: { id: 'user-1' },
+    }
+    const assetsConfig = {
+      provider: 's3',
+      region: 'auto',
+      accessKeyId: 'key',
+      secretAccessKey: 'secret',
+      bucketName: 'aitoearn',
+      endpoint: 'https://account.r2.cloudflarestorage.com',
+      cdnEndpoint: 'https://pub-r2.example.dev',
+      forcePathStyle: false,
+    } as AssetsConfig
+    const buffer = Buffer.from('fake-jpeg-bytes')
+    const storageProvider = {
+      parsePathFromUrl: vi.fn(() => 'user/media/202612/photo.jpg'),
+      headObject: vi.fn(async () => ({ contentType: 'image/jpeg', contentLength: buffer.byteLength })),
+      getObject: vi.fn(async () => ({ buffer })),
+    } as unknown as StorageProvider
+    const relayClientService = {
+      uploadFileBuffer: vi.fn(async () => 'https://relay-cdn.example.test/uploaded/photo.jpg'),
+      uploadFileFromLocalUrl: vi.fn(),
+    } as unknown as RelayClientService
+
+    const filter = new RelayExceptionFilter(
+      relayConfig,
+      assetsConfig,
+      relayClientService,
+      createRedisService() as any,
+      storageProvider,
+    )
+
+    const exception = new RelayAccountException('relay-account-1', 'local-account-1')
+    await firstValueFrom(filter.catch(exception, createHost(request, response)) as Observable<unknown>)
+
+    expect(storageProvider.parsePathFromUrl).toHaveBeenCalledWith('https://pub-r2.example.dev/user/media/202612/photo.jpg')
+    expect(storageProvider.headObject).toHaveBeenCalledWith('user/media/202612/photo.jpg')
+    expect(storageProvider.getObject).toHaveBeenCalledWith('user/media/202612/photo.jpg')
+    expect(relayClientService.uploadFileBuffer).toHaveBeenCalledWith(buffer, 'photo.jpg', 'image/jpeg')
+    expect(relayClientService.uploadFileFromLocalUrl).not.toHaveBeenCalled()
+
+    const proxyRequest = axiosMock.request.mock.calls[0][0]
+    expect(proxyRequest.data).toEqual({
+      accountId: 'relay-account-1',
+      imgUrlList: ['https://relay-cdn.example.test/uploaded/photo.jpg'],
+    })
+  })
+
+  it('strips bucket prefix when endpoint URL uses path style', async () => {
+    const response = createResponse()
+    const request = {
+      method: 'POST',
+      originalUrl: '/v2/channels/publish/flows',
+      headers: {},
+      body: {
+        videoUrl: 'http://rustfs.local:9000/aitoearn/user/media/202612/clip.mp4',
+      },
+      user: { id: 'user-1' },
+    }
+    const assetsConfig = {
+      provider: 's3',
+      region: 'us-east-1',
+      accessKeyId: 'rustfsadmin',
+      secretAccessKey: 'rustfsadmin',
+      bucketName: 'aitoearn',
+      endpoint: 'http://rustfs.local:9000',
+      cdnEndpoint: 'http://localhost:8080/oss',
+      forcePathStyle: true,
+    } as AssetsConfig
+    const buffer = Buffer.from('fake-mp4-bytes')
+    const storageProvider = {
+      parsePathFromUrl: vi.fn(() => 'aitoearn/user/media/202612/clip.mp4'),
+      headObject: vi.fn(async () => ({ contentType: 'video/mp4', contentLength: buffer.byteLength })),
+      getObject: vi.fn(async () => ({ buffer })),
+    } as unknown as StorageProvider
+    const relayClientService = {
+      uploadFileBuffer: vi.fn(async () => 'https://relay-cdn.example.test/uploaded/clip.mp4'),
+      uploadFileFromLocalUrl: vi.fn(),
+    } as unknown as RelayClientService
+
+    const filter = new RelayExceptionFilter(
+      relayConfig,
+      assetsConfig,
+      relayClientService,
+      createRedisService() as any,
+      storageProvider,
+    )
+
+    const exception = new RelayAccountException('relay-account-1', 'local-account-1')
+    await firstValueFrom(filter.catch(exception, createHost(request, response)) as Observable<unknown>)
+
+    expect(storageProvider.headObject).toHaveBeenCalledWith('user/media/202612/clip.mp4')
+    expect(storageProvider.getObject).toHaveBeenCalledWith('user/media/202612/clip.mp4')
+    expect(relayClientService.uploadFileBuffer).toHaveBeenCalledWith(buffer, 'clip.mp4', 'video/mp4')
   })
 })
 

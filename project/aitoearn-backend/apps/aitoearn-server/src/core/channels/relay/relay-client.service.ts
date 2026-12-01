@@ -36,12 +36,12 @@ export class RelayClientService {
     return this.request<T>({ method: 'DELETE', url: path, data })
   }
 
-  async uploadFileFromLocalUrl(localUrl: string): Promise<string> {
-    const filename = basename(new URL(localUrl).pathname)
-
-    const fileResponse = await axios.get(localUrl, { responseType: 'arraybuffer' })
-    const contentType = fileResponse.headers['content-type'] || 'application/octet-stream'
-    const size = (fileResponse.data as ArrayBuffer).byteLength
+  async uploadFileBuffer(
+    data: Buffer | ArrayBuffer,
+    filename: string,
+    contentType = 'application/octet-stream',
+  ): Promise<string> {
+    const size = data.byteLength
 
     const signResult = await this.post<UploadSignResult>('/assets/uploadSign', {
       filename,
@@ -53,13 +53,25 @@ export class RelayClientService {
       throw new Error(`uploadSign returned no uploadUrl: ${JSON.stringify(signResult)}`)
     }
 
-    await axios.put(signResult.uploadUrl, fileResponse.data, {
+    await axios.put(signResult.uploadUrl, data, {
       headers: { 'Content-Type': contentType },
     })
 
     await this.post(`/assets/${signResult.id}/confirm`, {})
 
     return signResult.url
+  }
+
+  async uploadFileFromLocalUrl(localUrl: string): Promise<string> {
+    const filename = basename(new URL(localUrl).pathname)
+
+    const fileResponse = await axios.get(localUrl, { responseType: 'arraybuffer' })
+    const rawContentType = fileResponse.headers['content-type']
+    const contentType = typeof rawContentType === 'string' && rawContentType
+      ? rawContentType
+      : 'application/octet-stream'
+
+    return this.uploadFileBuffer(fileResponse.data as ArrayBuffer, filename, contentType)
   }
 
   private async request<T>(options: AxiosRequestConfig): Promise<T> {

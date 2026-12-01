@@ -33,3 +33,12 @@
 - 中国版 API Key 只能搭配 `aitoearn.cn` 相关 URL；国际版 API Key 只能搭配 `aitoearn.ai` 相关 URL。环境和 Key 不匹配会导致 401。
 - MCP 示例需要按环境区分 `https://aitoearn.cn/api/unified/mcp` / `https://aitoearn.ai/api/unified/mcp`，SSE 示例同理区分 `/api/unified/sse`。
 - Relay 示例需要按 `RELAY_API_KEY` 来源选择 `RELAY_SERVER_URL`：中国版使用 `https://aitoearn.cn/api`，国际版使用 `https://aitoearn.ai/api`。
+
+## Local Docker Deployment
+
+- 根目录 `docker-compose.override.yml` 会被 Docker Compose 自动加载，将 `aitoearn-ai`、`aitoearn-server`、`aitoearn-web` 的 `pull_policy` 覆盖为 `never`，避免 `docker compose up` 拉取远端镜像覆盖本地源码构建的镜像。
+- 统一使用 `scripts/local-deploy.sh` 进行本地构建与日常运维：
+  - `./scripts/local-deploy.sh up`：启动或恢复全部容器（不重新构建镜像；修改 `.env` 后使用）。
+  - `./scripts/local-deploy.sh restart [service...]`：重启服务（默认重启 3 个业务服务；修改 `config.yaml` 或 `nginx/nginx.conf` 后只需重启，无需重建镜像）。
+  - `./scripts/local-deploy.sh rebuild [all|server|ai|web]`：修改源码后按需增量重建单个服务镜像或全量重建，并自动重建对应容器。
+  - `./scripts/local-deploy.sh status` / `logs [service...]`：查看容器健康状态与日志。

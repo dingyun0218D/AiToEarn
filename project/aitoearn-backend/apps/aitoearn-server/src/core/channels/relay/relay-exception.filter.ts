@@ -1,7 +1,8 @@
-import type { AssetsConfig } from '@yikart/assets'
+import type { AssetsConfig, StorageProvider } from '@yikart/assets'
 import type { Method } from 'axios'
 import type { Request, Response } from 'express'
 import { randomBytes } from 'node:crypto'
+import { basename } from 'node:path'
 import {
   ArgumentsHost,
   Catch,
@@ -29,6 +30,7 @@ export class RelayExceptionFilter extends GlobalExceptionFilter<unknown> {
     private readonly assetsConfig: AssetsConfig | undefined,
     private readonly relayClientService: RelayClientService | undefined,
     private readonly redisService?: ServerRedisService,
+    private readonly storageProvider?: StorageProvider,
   ) {
     super()
     this.localUrlPrefixes = []
@@ -156,19 +158,52 @@ export class RelayExceptionFilter extends GlobalExceptionFilter<unknown> {
     const localUrls = [...new Set(bodyStr.match(urlPattern) || [])]
 
     for (const localUrl of localUrls) {
-      let downloadUrl = localUrl
-      const cdnPrefix = this.assetsConfig?.cdnEndpoint?.replace(/\/+$/, '')
-      const endpointPrefix = this.assetsConfig?.endpoint?.replace(/\/+$/, '')
-      if (cdnPrefix && endpointPrefix && localUrl.startsWith(cdnPrefix)) {
-        const bucket = this.assetsConfig?.bucketName || ''
-        const internalBase = `${endpointPrefix}${bucket ? `/${bucket}` : ''}`
-        downloadUrl = localUrl.replace(cdnPrefix, internalBase)
-      }
-      const relayUrl = await this.relayClientService.uploadFileFromLocalUrl(downloadUrl)
+      const relayUrl = await this.uploadLocalUrlToRelay(localUrl)
       bodyStr = bodyStr.replaceAll(localUrl, relayUrl)
     }
 
     return JSON.parse(bodyStr)
+  }
+
+  private async uploadLocalUrlToRelay(localUrl: string): Promise<string> {
+    if (!this.storageProvider) {
+      return this.relayClientService!.uploadFileFromLocalUrl(localUrl)
+    }
+
+    const objectPath = this.extractObjectPath(localUrl)
+    const [headResult, { buffer }] = await Promise.all([
+      this.storageProvider.headObject(objectPath).catch(() => undefined),
+      this.storageProvider.getObject(objectPath),
+    ])
+
+    if (!buffer) {
+      throw new Error(`Storage object body is empty: ${objectPath}`)
+    }
+
+    const filename = basename(objectPath)
+    const contentType = headResult?.contentType || 'application/octet-stream'
+
+    return this.relayClientService!.uploadFileBuffer(buffer, filename, contentType)
+  }
+
+  private extractObjectPath(localUrl: string): string {
+    let objectPath = this.storageProvider!.parsePathFromUrl(localUrl)
+    const endpointPrefix = this.assetsConfig?.endpoint?.replace(/\/+$/, '')
+    const cdnPrefix = this.assetsConfig?.cdnEndpoint?.replace(/\/+$/, '')
+    const isEndpointUrl = !!endpointPrefix
+      && localUrl.startsWith(endpointPrefix)
+      && (!cdnPrefix || !localUrl.startsWith(cdnPrefix))
+
+    if (isEndpointUrl) {
+      const bucket = this.assetsConfig?.provider === 'ali-oss'
+        ? this.assetsConfig.bucket
+        : this.assetsConfig?.bucketName
+      if (bucket && objectPath.startsWith(`${bucket}/`)) {
+        objectPath = objectPath.slice(bucket.length + 1)
+      }
+    }
+
+    return objectPath
   }
 
   private buildForwardHeaders(request: Request): Record<string, string> {
