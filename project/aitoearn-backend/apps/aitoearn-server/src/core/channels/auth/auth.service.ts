@@ -429,7 +429,7 @@ export class AuthService {
     platform: AccountType | undefined,
     sessionId: string,
   ): Promise<AuthSessionResult> {
-    if (this.relayClientService?.enabled) {
+    if (this.relayClientService?.shouldRelayPlatform(platform)) {
       throw new RelayAuthException()
     }
     const session = await this.redis.getChannelAuthSession<AuthSession>(sessionId)
@@ -730,6 +730,7 @@ export class AuthService {
       groupId: input.groupId,
       fansCount: input.fansCount,
       followingCount: input.followingCount,
+      relayAccountRef: null,
     }
     let account = await this.accountRepo.getByIdentity(identity)
     let created = false
@@ -874,7 +875,7 @@ export class AuthService {
       throw new AppException(ResponseCode.PlatformNotSupported, { platform })
     }
 
-    if (this.relayClientService?.enabled) {
+    if (this.relayClientService?.shouldRelayPlatform(platform)) {
       throw new RelayAuthException()
     }
 

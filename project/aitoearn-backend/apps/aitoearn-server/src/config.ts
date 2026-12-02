@@ -28,6 +28,7 @@ export const relayConfigSchema = z.object({
   serverUrl: httpUrlSchema.describe('中转服务器地址'),
   apiKey: z.string().describe('用户 API Key'),
   callbackUrl: httpUrlSchema.describe('OAuth 回调完整地址，如 http://localhost:3000/api/v2/channels/relay/callback'),
+  directPlatforms: z.array(z.string()).default([]).describe('跳过中转、直接使用本地开发者配置直连授权的平台列表，如 ["twitter"]'),
 })
 
 export const apiKeyConfigSchema = z.object({

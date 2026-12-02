@@ -6,6 +6,7 @@ import { AccountStatus } from '@yikart/mongodb'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ChannelPlatformException, PlatformErrorCategory, PlatformErrorCauseType } from '../platforms/platforms.exception'
 import { AuthCallbackResponseType } from '../platforms/platforms.interface'
+import { RelayAuthException } from '../relay/relay-auth.exception'
 import { ChannelAuthSessionFlow } from './auth.interface'
 import { AuthService } from './auth.service'
 
@@ -97,7 +98,7 @@ vi.mock('../relay/relay-client.service', () => ({
   RelayClientService: class RelayClientService {},
 }))
 
-function createService() {
+function createService(relayClientService?: { enabled?: boolean, shouldRelayPlatform: (platform?: string) => boolean }) {
   const provider = {
     generateAuthUrl: vi.fn(async (input: GenerateAuthUrlInput) => ({
       url: `https://provider.example.test/oauth?state=${input.state}`,
@@ -230,6 +231,7 @@ function createService() {
       accountGroupRepo as never,
       redis as never,
       eventStream as never,
+      relayClientService as never,
     ),
     provider,
     credentialService,
@@ -1625,5 +1627,69 @@ describe('channel auth service', () => {
 
     expect(accountRepo.updateById).toHaveBeenCalledWith('account-1', { status: AccountStatus.ABNORMAL })
     expect(credentialService.invalidateCredential).toHaveBeenCalledWith('account-1')
+  })
+
+  it('bypasses relay auth for directPlatforms while still relaying other platforms', async () => {
+    const relayClientService = {
+      enabled: true,
+      shouldRelayPlatform: vi.fn((platform?: string) => platform !== AccountType.Twitter),
+    }
+    const { service, redis } = createService(relayClientService)
+    redis.getChannelAuthSession.mockResolvedValue({
+      id: 'session-1',
+      flow: ChannelAuthSessionFlow.AccountAuth,
+      userId: 'user-1',
+      platform: AccountType.Twitter,
+      groupId: 'group-default',
+      status: ChannelAuthSessionStatus.Pending,
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    } satisfies AuthSession)
+
+    const directStart = await service.startAuth({
+      userId: 'user-1',
+      platform: AccountType.Twitter,
+    })
+    expect(directStart.url).toContain('https://provider.example.test/oauth')
+
+    const directStatus = await service.getAuthSessionResult('user-1', AccountType.Twitter, 'session-1')
+    expect(directStatus.sessionId).toBe('session-1')
+
+    await expect(service.startAuth({
+      userId: 'user-1',
+      platform: AccountType.YouTube,
+    })).rejects.toBeInstanceOf(RelayAuthException)
+
+    await expect(service.getAuthSessionResult('user-1', AccountType.YouTube, 'session-1'))
+      .rejects
+      .toBeInstanceOf(RelayAuthException)
+  })
+
+  it('clears relayAccountRef when re-authorizing an existing relay account directly', async () => {
+    const { service, accountRepo } = createService()
+    accountRepo.getByIdentity.mockResolvedValue({
+      id: 'account-1',
+      userId: 'user-1',
+      relayAccountRef: 'relay-ref-1',
+    } as never)
+
+    await service.connectAccountProfile({
+      userId: 'user-1',
+      platform: AccountType.Twitter,
+      profile: {
+        platformUid: 'twitter-uid-1',
+        account: 'handle1',
+        displayName: 'Handle One',
+      },
+      credential: {
+        accessToken: 'direct-access-token',
+        refreshToken: 'direct-refresh-token',
+      },
+      source: 'auth',
+    })
+
+    expect(accountRepo.updateByIdentity).toHaveBeenCalledWith(
+      { type: AccountType.Twitter, uid: 'twitter-uid-1', account: undefined },
+      expect.objectContaining({ relayAccountRef: null }),
+    )
   })
 })

@@ -20,6 +20,19 @@ export class RelayClientService {
     return !!config.relay
   }
 
+  shouldRelayPlatform(platform?: string): boolean {
+    if (!this.enabled) {
+      return false
+    }
+    if (!platform) {
+      return true
+    }
+    const normalizedPlatform = platform.toLowerCase()
+    return !(config.relay?.directPlatforms ?? []).some(
+      directPlatform => directPlatform.toLowerCase() === normalizedPlatform,
+    )
+  }
+
   async get<T>(path: string, params?: Record<string, any>): Promise<T> {
     return this.request<T>({ method: 'GET', url: path, params })
   }
