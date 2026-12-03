@@ -1,6 +1,141 @@
-import type { ContentBlockParam } from '@anthropic-ai/sdk/resources'
+import type { Base64ImageSource, ContentBlockParam } from '@anthropic-ai/sdk/resources'
 import type { ContentBlock } from './agent.dto'
 import { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
+
+const SUPPORTED_INLINE_IMAGE_MEDIA_TYPES = new Set<Base64ImageSource['media_type']>([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+])
+
+const DEFAULT_INLINE_IMAGE_MAX_BYTES = 5 * 1024 * 1024 // 5MB (Anthropic inline image limit)
+const DEFAULT_INLINE_IMAGE_TIMEOUT_MS = 15_000
+
+export interface InlineImageBlocksOptions {
+  maxBytes?: number
+  timeoutMs?: number
+  fetchFn?: typeof fetch
+  logger?: {
+    warn: (obj: unknown, msg?: string) => void
+  }
+}
+
+function normalizeInlineImageMediaType(
+  contentType: string | null,
+  url: string,
+): Base64ImageSource['media_type'] | undefined {
+  const normalized = contentType?.split(';')[0]?.trim().toLowerCase()
+  if (normalized === 'image/jpg') {
+    return 'image/jpeg'
+  }
+  if (normalized && SUPPORTED_INLINE_IMAGE_MEDIA_TYPES.has(normalized as Base64ImageSource['media_type'])) {
+    return normalized as Base64ImageSource['media_type']
+  }
+
+  try {
+    const pathname = new URL(url).pathname.toLowerCase()
+    if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg')) {
+      return 'image/jpeg'
+    }
+    if (pathname.endsWith('.png')) {
+      return 'image/png'
+    }
+    if (pathname.endsWith('.gif')) {
+      return 'image/gif'
+    }
+    if (pathname.endsWith('.webp')) {
+      return 'image/webp'
+    }
+  }
+  catch {
+    return undefined
+  }
+
+  return undefined
+}
+
+/**
+ * 将 ContentBlockParam 中的 URL 图片块预下载并转换为 base64 内联块
+ * 避免多轮 Agent 对话中上游模型每轮重复跨公网拉取图片 URL 导致偶发 400 失败
+ * 超过体积限制、类型不支持或下载失败时自动降级保留原 URL 块
+ */
+export async function inlineImageBlocks(
+  blocks: ContentBlockParam[],
+  options: InlineImageBlocksOptions = {},
+): Promise<ContentBlockParam[]> {
+  const maxBytes = options.maxBytes ?? DEFAULT_INLINE_IMAGE_MAX_BYTES
+  const timeoutMs = options.timeoutMs ?? DEFAULT_INLINE_IMAGE_TIMEOUT_MS
+  const fetchFn = options.fetchFn ?? fetch
+
+  return await Promise.all(blocks.map(async (block): Promise<ContentBlockParam> => {
+    if (block.type !== 'image' || block.source.type !== 'url') {
+      return block
+    }
+
+    const { url } = block.source
+    try {
+      const response = await fetchFn(url, {
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+
+      if (!response.ok) {
+        options.logger?.warn({ url, status: response.status }, 'Failed to fetch image for base64 inlining, falling back to URL')
+        return block
+      }
+
+      const contentLengthHeader = response.headers.get('content-length')
+      const contentLength = contentLengthHeader ? Number(contentLengthHeader) : Number.NaN
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        options.logger?.warn({ url, contentLength, maxBytes }, 'Image exceeds inline size limit, falling back to URL')
+        return block
+      }
+
+      const mediaType = normalizeInlineImageMediaType(response.headers.get('content-type'), url)
+      if (!mediaType) {
+        options.logger?.warn({ url, contentType: response.headers.get('content-type') }, 'Unsupported image media type for base64 inlining, falling back to URL')
+        return block
+      }
+
+      const arrayBuffer = await response.arrayBuffer()
+      if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > maxBytes) {
+        options.logger?.warn({ url, byteLength: arrayBuffer.byteLength, maxBytes }, 'Image byte length invalid for base64 inlining, falling back to URL')
+        return block
+      }
+
+      return {
+        ...block,
+        source: {
+          type: 'base64',
+          media_type: mediaType,
+          data: Buffer.from(arrayBuffer).toString('base64'),
+        },
+      }
+    }
+    catch (error) {
+      options.logger?.warn({ url, error }, 'Error fetching image for base64 inlining, falling back to URL')
+      return block
+    }
+  }))
+}
+
+/**
+ * 脱敏 ContentBlockParam 供 debug 日志输出，避免将大段 base64 图片数据写入日志
+ */
+export function sanitizeContentBlocksForLog(blocks: ContentBlockParam[]): ContentBlockParam[] {
+  return blocks.map((block) => {
+    if (block.type === 'image' && block.source.type === 'base64') {
+      return {
+        ...block,
+        source: {
+          ...block.source,
+          data: `<base64:${block.source.data.length} chars>`,
+        },
+      }
+    }
+    return block
+  })
+}
 
 /**
  * 标准化 prompt 为 content 数组

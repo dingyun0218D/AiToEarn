@@ -42,7 +42,7 @@ import { AiAvailabilityService } from '../../ai-availability'
 import { RelayMediaResolverService } from '../../ai/relay-media'
 import { ChannelsToolName, CLAUDE_CODE_ROUTER_PROVIDER_NAME, McpServerName, POLLING_TASK_AGENT_PROMPT, SKILL_ANALYZER_AGENT_PROMPT, SYSTEM_PROMPT } from '../agent.constants'
 import { ContentBlock, CreateContentGenerationTaskDto } from '../agent.dto'
-import { enhancePrompt, filterHeaders, normalizePrompt, sanitizeMessage, shouldFilterSyntheticMessage } from '../agent.utils'
+import { enhancePrompt, filterHeaders, inlineImageBlocks, normalizePrompt, sanitizeContentBlocksForLog, sanitizeMessage, shouldFilterSyntheticMessage } from '../agent.utils'
 import {
   AgentMessageType,
   AgentMessageVoHelper,
@@ -315,7 +315,10 @@ export class AgentRuntimeService {
                       }
                       return block
                     })
-                    const updatedResponse = await this.resolveRelayJson(mappedResponse)
+                    const resolvedResponse = await this.resolveRelayJson(mappedResponse)
+                    const updatedResponse = await inlineImageBlocks(resolvedResponse, {
+                      logger: this.logger,
+                    })
                     return {
                       hookSpecificOutput: {
                         hookEventName: 'PostToolUse',
@@ -345,7 +348,7 @@ export class AgentRuntimeService {
       ...enhancedContent,
     ]
 
-    this.logger.debug({ content }, 'Content')
+    this.logger.debug({ content: sanitizeContentBlocksForLog(content) }, 'Content')
 
     const req = query({
       prompt: (async function* () {
@@ -468,6 +471,8 @@ export class AgentRuntimeService {
           void this.contentGenerateRepository.updateStatus(taskId, ContentGenerationTaskStatus.Aborted)
         })
 
+        let errorChunkEmitted = false
+
         return from(this.prepareAgentPrompt(dto)).pipe(
           mergeMap(({ normalizedContent, enhancedContent, systemPromptContent }) => {
             const userMessage = {
@@ -575,7 +580,11 @@ export class AgentRuntimeService {
               skip(1),
               filter(chunk => !shouldFilterSyntheticMessage(chunk)),
               concatMap(async (chunk) => {
-                return this.transformMessage(chunk, taskId, userId, userType, taskResult, sessionId)
+                const transformed = await this.transformMessage(chunk, taskId, userId, userType, taskResult, sessionId)
+                if (transformed.type === AgentMessageType.Error) {
+                  errorChunkEmitted = true
+                }
+                return transformed
               }),
             )
 
@@ -611,9 +620,17 @@ export class AgentRuntimeService {
               return of()
             }
 
+            if (errorChunkEmitted) {
+              this.logger.debug({ taskId, sessionId }, `Error chunk already emitted for task ${taskId}, skipping duplicate error chunk`)
+              return of()
+            }
+
             void this.contentGenerateRepository.updateStatus(taskId, ContentGenerationTaskStatus.Error)
 
-            const payload = getExceptionPayload(error)
+            const exception = error instanceof AppException
+              ? error
+              : new AppException(ResponseCode.AgentTaskFailed)
+            const payload = getExceptionPayload(exception)
             const errorChunk = ContentGenerationTaskErrorChunkVo.create({
               type: AgentMessageType.Error,
               ...payload,
@@ -804,6 +821,8 @@ export class AgentRuntimeService {
     if (chunk.type === 'result') {
       const { session_id, modelUsage, ...restChunk } = chunk
       const currentSessionId = sessionId || session_id || undefined
+      const isErrorResult = chunk.subtype !== 'success' || chunk.is_error === true
+
       if ('total_cost_usd' in chunk) {
         await this.aiLogRepo.create({
           userId,
@@ -815,7 +834,7 @@ export class AgentRuntimeService {
           type: AiLogType.Agent,
           request: {},
           response: { modelUsage, taskResult },
-          status: AiLogStatus.Success,
+          status: isErrorResult ? AiLogStatus.Failed : AiLogStatus.Success,
         })
       }
 
@@ -825,51 +844,55 @@ export class AgentRuntimeService {
         modelUsage,
       })
 
-      switch (chunk.subtype) {
-        case 'success': {
-          const messageToSave = {
-            ...restChunk,
-            message: chunk.result,
-            result: taskResult,
-          } as Omit<typeof restChunk, 'session_id'> & { message?: string, result?: TaskResult }
+      if (!isErrorResult && chunk.subtype === 'success') {
+        const messageToSave = {
+          ...restChunk,
+          message: chunk.result,
+          result: taskResult,
+        } as Omit<typeof restChunk, 'session_id'> & { message?: string, result?: TaskResult }
 
-          await this.contentGenerateRepository.updateMessage(taskId, messageToSave as unknown as Record<string, unknown>)
+        await this.contentGenerateRepository.updateMessage(taskId, messageToSave as unknown as Record<string, unknown>)
 
-          const requiresActionTypes = ['createChannel', 'updateChannel', 'loginChannel']
-          const resultArray = taskResult ? (Array.isArray(taskResult) ? taskResult : [taskResult]) : []
-          const hasRequiresAction = resultArray.some(item => item && 'action' in item && requiresActionTypes.includes(item.action as string))
-          const finalStatus = hasRequiresAction ? ContentGenerationTaskStatus.RequiresAction : ContentGenerationTaskStatus.Completed
+        const requiresActionTypes = ['createChannel', 'updateChannel', 'loginChannel']
+        const resultArray = taskResult ? (Array.isArray(taskResult) ? taskResult : [taskResult]) : []
+        const hasRequiresAction = resultArray.some(item => item && 'action' in item && requiresActionTypes.includes(item.action as string))
+        const finalStatus = hasRequiresAction ? ContentGenerationTaskStatus.RequiresAction : ContentGenerationTaskStatus.Completed
 
-          void this.contentGenerateRepository.updateStatus(taskId, finalStatus)
+        void this.contentGenerateRepository.updateStatus(taskId, finalStatus)
 
-          return ContentGenerationTaskAgentChunkVo.create({
-            type: this.getMessageType(chunk),
-            message: AgentMessageVoHelper.create(messageToSave),
-          })
-        }
-
-        default: {
-          void this.contentGenerateRepository.updateStatus(taskId, ContentGenerationTaskStatus.Error)
-
-          const errorCodeMap: Record<string, ResponseCode> = {
-            error_max_budget_usd: ResponseCode.AgentTaskFailed,
-            error_during_execution: ResponseCode.AgentTaskFailed,
-            error_max_turns: ResponseCode.AgentTaskFailed,
-            error_max_structured_output_retries: ResponseCode.AgentTaskFailed,
-          }
-          const responseCode = errorCodeMap[chunk.subtype] || ResponseCode.AgentTaskFailed
-
-          const payload = getExceptionPayload(new AppException(responseCode))
-          const errorResult = ContentGenerationTaskErrorChunkVo.create({
-            type: AgentMessageType.Error,
-            ...payload,
-            timestamp: Date.now(),
-          })
-
-          await this.contentGenerateRepository.updateMessage(taskId, errorResult)
-          return errorResult
-        }
+        return ContentGenerationTaskAgentChunkVo.create({
+          type: this.getMessageType(chunk),
+          message: AgentMessageVoHelper.create(messageToSave),
+        })
       }
+
+      this.logger.error({
+        taskId,
+        sessionId: currentSessionId,
+        subtype: chunk.subtype,
+        isError: chunk.is_error,
+        result: 'result' in chunk ? chunk.result : undefined,
+      }, `Agent task ${taskId} returned error result`)
+
+      void this.contentGenerateRepository.updateStatus(taskId, ContentGenerationTaskStatus.Error)
+
+      const errorCodeMap: Record<string, ResponseCode> = {
+        error_max_budget_usd: ResponseCode.AgentTaskFailed,
+        error_during_execution: ResponseCode.AgentTaskFailed,
+        error_max_turns: ResponseCode.AgentTaskFailed,
+        error_max_structured_output_retries: ResponseCode.AgentTaskFailed,
+      }
+      const responseCode = errorCodeMap[chunk.subtype] || ResponseCode.AgentTaskFailed
+
+      const payload = getExceptionPayload(new AppException(responseCode))
+      const errorResult = ContentGenerationTaskErrorChunkVo.create({
+        type: AgentMessageType.Error,
+        ...payload,
+        timestamp: Date.now(),
+      })
+
+      await this.contentGenerateRepository.updateMessage(taskId, errorResult)
+      return errorResult
     }
 
     const messageToSave = 'session_id' in chunk
@@ -899,9 +922,12 @@ export class AgentRuntimeService {
   }> {
     const normalizedContent = normalizePrompt(dto.prompt)
     const relayContent = await this.resolveRelayJson(normalizedContent)
+    const enhancedContent = await inlineImageBlocks(enhancePrompt(relayContent), {
+      logger: this.logger,
+    })
     return {
       normalizedContent,
-      enhancedContent: enhancePrompt(relayContent),
+      enhancedContent,
       systemPromptContent: await this.buildSystemPromptContent(),
     }
   }
